@@ -1,0 +1,10 @@
+# hookcats 备份文件
+*.hopet-backup
+
+# Python
+__pycache__/
+*.pyc
+
+# 宠物素材（从 OpenPet 转换，太大不提交）
+pets/nia/spritesheet.png
+pets/nia/spritesheet.webp

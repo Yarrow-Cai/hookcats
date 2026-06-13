@@ -1,0 +1,38 @@
+{
+  "id": "nia",
+  "displayName": "Nia",
+  "spritesheetPath": "spritesheet.png",
+  "grid": {
+    "columns": 8,
+    "rows": 9,
+    "cellWidth": 192,
+    "cellHeight": 208
+  },
+  "states": {
+    "idle": {
+      "row": 0,
+      "frames": 8
+    },
+    "thinking": {
+      "row": 1,
+      "frames": 8
+    },
+    "tool-running": {
+      "row": 2,
+      "frames": 8
+    },
+    "success": {
+      "row": 3,
+      "frames": 8
+    },
+    "failure": {
+      "row": 4,
+      "frames": 8
+    },
+    "attention": {
+      "row": 5,
+      "frames": 8
+    }
+  },
+  "scale": 0.7
+}
