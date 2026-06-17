@@ -1,82 +1,201 @@
 # hookcats 🐱
 
-> Windows 桌面 AI 宠物 Hook 插件 —— **hook** 驱动 **cats**（宠物）
+> OpenPet-first、builtin optional 的 Claude Code / Codex CLI 桌面宠物 hook/CLI 工具。
 
-Claude Code / Codex CLI 工作时，桌面宠物自动跟随状态变化：思考、执行工具、完成、出错、需要关注。
+hookcats 把 AI agent 的生命周期事件翻译成桌面宠物状态：思考、执行工具、完成、出错、需要关注。默认控制 [OpenPet](https://github.com/X-T-E-R/OpenPet) 的本地 HTTP runtime，也可以使用项目自带的 tkinter builtin daemon。
 
-**hookcats 本身不渲染宠物**，它只是一个 hook 桥接插件——把 AI agent 的生命周期事件翻译成 [OpenPet](https://github.com/X-T-E-R/OpenPet) 的 HTTP API 调用。
+## 运行模式
 
-## 架构
+| 模式 | 默认地址 | 说明 |
+|---|---|---|
+| `openpet` | `http://127.0.0.1:17321` | 默认模式，效果和素材管理交给 OpenPet。 |
+| `builtin` | `http://127.0.0.1:17322` | 可选模式，使用 `hookcats.py` 自带透明 tkinter 宠物窗口。 |
 
+显式选择运行时：
+
+```powershell
+python hookcats_cli.py doctor --runtime openpet
+python hookcats_cli.py doctor --runtime builtin
+python hookcats_cli.py doctor --base-url http://127.0.0.1:17322
 ```
-Claude Code / Codex CLI
-    │  hook 事件
-    ▼
-~/.claude/settings.json  /  ~/.codex/hooks.json
-    │  调用 bridge
-    ▼
-hookcats_bridge.py       ← 这个项目
-    │  POST /api/event
-    ▼
-OpenPet (127.0.0.1:17321)
-    │  桌面宠物动画
-    ▼
-桌 面 宠 物 🐱
-```
-
-## 特性
-
-- **静默模式** — OpenPet 没跑时自动跳过，不阻塞 agent，不报错
-- **30 秒冷却** — 首次连接失败后 30 秒内不再重试，节约 CPU
-- **安全 merge** — 安装 hook 不覆盖用户已有的 hook 配置，自动备份
-- **双平台支持** — Claude Code（10 事件）+ Codex CLI（6 事件）
 
 ## 快速开始
 
-```bash
-# 1. 启动 OpenPet（桌面宠物运行时）
-# 2. 安装 hook
-cd hookcats
-python install.py
+### 1. 检查运行时
 
-# 3. 打开 Claude Code / Codex CLI 开始工作
-# 宠物会自动跟着变化！
+先启动 OpenPet，然后运行：
+
+```powershell
+python hookcats_cli.py doctor --json
 ```
 
-### 状态映射
+如果想用 builtin daemon：
 
-| Agent 事件 | 宠物表现 |
-|-----------|---------|
-| UserPromptSubmit | 🤔 thinking |
-| PreToolUse | 🔧 tool-running |
-| PostToolUse / Stop | ✅ success |
-| PostToolUseFailure | ❌ failure |
-| PermissionRequest / AskUser | ⚠ attention |
-
-### 卸载
-
-```bash
-python install.py --uninstall
+```powershell
+python hookcats.py --pet pets/nia
+python hookcats_cli.py doctor --runtime builtin --json
 ```
+
+### 2. 预览安装
+
+```powershell
+python hookcats_cli.py install --dry-run
+```
+
+### 3. 安装 hook
+
+```powershell
+python hookcats_cli.py install
+```
+
+这会把 `hookcats_bridge.py` 注册到：
+
+- `~/.claude/settings.json`
+- `~/.codex/hooks.json`
+
+不会覆盖用户已有 hook；hookcats 写入的旧条目会被替换。
+
+### 4. 手动测试
+
+```powershell
+python hookcats_cli.py event thinking --message "思考中"
+python hookcats_cli.py say "继续思考..."
+python hookcats_cli.py event success --message "完成"
+```
+
+`say` 只更新气泡文字，不改变当前动作状态。
+
+## CLI 命令
+
+```powershell
+python hookcats_cli.py --help
+python hookcats_cli.py doctor --json
+python hookcats_cli.py status --json
+python hookcats_cli.py say "Thinking..." --ttl-ms 4000
+python hookcats_cli.py event thinking --message "思考中"
+python hookcats_cli.py install --dry-run
+python hookcats_cli.py uninstall --dry-run
+```
+
+### install / uninstall
+
+```powershell
+python hookcats_cli.py install --target claude
+python hookcats_cli.py install --target codex
+python hookcats_cli.py install --runtime builtin
+python hookcats_cli.py install --base-url http://127.0.0.1:17322
+python hookcats_cli.py uninstall --target claude
+```
+
+`--dry-run` 只展示将写入或移除的内容，不修改文件。
+
+## Hook 状态映射
+
+| Agent 事件 | 宠物状态 |
+|---|---|
+| `UserPromptSubmit` | `thinking` |
+| `PreToolUse` | `tool-running` |
+| `PostToolUse` / `Stop` | `success` |
+| `PostToolUseFailure` / `StopFailure` | `failure` |
+| `PermissionRequest` / `AskUserQuestion` | `attention` |
+
+## 状态持续策略
+
+| 状态 | 行为 |
+|---|---|
+| `thinking` | 持续循环，直到收到终态、新状态或兜底超时。 |
+| `tool-running` | 持续循环，直到收到终态、新状态或兜底超时。 |
+| `reviewing` | 持续循环，builtin 无素材时复用 `thinking` 动画。 |
+| `attention` | 持续循环，直到用户处理后收到新事件或兜底超时。 |
+| `success` | 短暂展示后回到 `idle`。 |
+| `failure` | 短暂展示后回到 `idle`。 |
+| `idle` | builtin/custom runtime 可用；OpenPet 的 `/api/event` 不支持该事件，请等待 OpenPet 自动回 idle。 |
+
+## 环境变量
+
+优先级从高到低：
+
+1. `--base-url`
+2. `--runtime`
+3. `HOOKCATS_BASE_URL`
+4. `HOOKCATS_RUNTIME`
+5. `OPENPET_URL`，兼容旧用法
+6. 默认 `openpet`
+
+示例：
+
+```powershell
+$env:HOOKCATS_RUNTIME = "builtin"
+python hookcats_cli.py doctor
+```
+
+## builtin daemon
+
+builtin 模式是一个轻量 tkinter 运行时：
+
+```powershell
+python hookcats.py --pet pets/nia
+```
+
+特性：
+
+- HTTP server: `127.0.0.1:17322`
+- `POST /api/event`
+- `POST /api/say`
+- `GET /api/status`
+- spritesheet 宠物加载失败时回退到内置像素猫
+- 左键拖拽，右键退出
+
+## 故障排查
+
+### runtime 不可达
+
+```powershell
+python hookcats_cli.py doctor --json
+```
+
+检查 `runtimeReachable`、`baseUrl` 和 `runtimeError`。
+
+### 端口不对
+
+OpenPet 默认是 `17321`，builtin 默认是 `17322`。如果 OpenPet 设置了自定义端口：
+
+```powershell
+python hookcats_cli.py doctor --base-url http://127.0.0.1:<port>
+```
+
+### hook 未安装
+
+```powershell
+python hookcats_cli.py doctor --json
+python hookcats_cli.py install --dry-run
+python hookcats_cli.py install
+```
+
+### Codex hooks 未启用
+
+检查 `~/.codex/config.toml`：
+
+```toml
+[features]
+codex_hooks = true
+```
+
+## 设计原则
+
+- 手动 CLI：可观测，失败时返回非 0。
+- hook bridge：非阻塞，宠物失败不能影响 Claude Code / Codex CLI。
+- 默认 OpenPet：效果和素材管理优先交给 OpenPet。
+- builtin optional：保留一个无需 OpenPet 的本地回退运行时。
 
 ## 致谢
 
 本项目融合了两个优秀开源项目的设计思路：
 
-- **[BinaryFroggy/Hopet](https://github.com/BinaryFroggy/Hopet)** — macOS AI 桌面宠物，提供了完整的 **hook 注册机制**（`~/.claude/settings.json` + `~/.codex/hooks.json` 的 JSON merge 策略）和 **10+6 事件映射方案**。hookcats 的 `install.py` 核心逻辑直接参考了 Hopet 的 `HookInstaller.swift` 和 `HookScriptTemplates.swift`。
+- **[BinaryFroggy/Hopet](https://github.com/BinaryFroggy/Hopet)** — macOS AI 桌面宠物，提供了 hook 注册机制和事件映射方案参考。
+- **[X-T-E-R/OpenPet](https://github.com/X-T-E-R/OpenPet)** — 跨平台桌面宠物运行时，提供透明置顶窗口渲染和 HTTP API 控制接口。
 
-- **[X-T-E-R/OpenPet](https://github.com/X-T-E-R/OpenPet)** — 跨平台（Windows/macOS/Linux）桌面宠物运行时，提供了透明置顶窗口渲染和 **HTTP API**（`POST /api/event`）控制接口。hookcats 的 `hookcats_bridge.py` 将 hook 事件翻译为 OpenPet 的 companion event 格式。
-
-hookcats 站在两个项目的肩膀上：取 Hopet 的 hook 安装智慧，接 OpenPet 的 Windows 渲染能力，做成一个轻量的桥接插件。感谢两位作者的开源贡献！🙏
-
-## 文件
-
-| 文件 | 说明 |
-|------|------|
-| `install.py` | 一键安装/卸载 hook 到 Claude Code / Codex CLI |
-| `hookcats_bridge.py` | Hook 桥接脚本（hook 调用 → OpenPet HTTP API） |
-| `hookcats.py` | 宠物 daemon（独立模式，可选，含 spritesheet 加载） |
-| `pets/nia/` | 示例宠物素材（从 OpenPet 转换，需自行准备） |
+hookcats 取 Hopet 的 hook 安装思路，接 OpenPet 的 Windows 渲染能力，并保留 builtin daemon 作为轻量可选运行时。感谢两位作者的开源贡献！🙏
 
 ## License
 

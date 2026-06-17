@@ -17,10 +17,22 @@ import sys
 import os
 import io
 
+def configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+
+configure_stdio()
+
 PORT = 17322
 FPS = 10
 BUBBLE_TTL = 4000
-STATE_TTL = {"success": 2500, "failure": 3000}
+TERMINAL_STATE_TTL = {"success": 2500, "failure": 3000}
+ONGOING_STATES = {"thinking", "tool-running", "reviewing", "attention"}
+ONGOING_STATE_TTL = 10 * 60 * 1000
 
 # ── Spritesheet 宠物加载 ───────────────────────────────
 
@@ -80,7 +92,7 @@ def load_pet(pet_dir: str | None) -> dict | None:
             }
 
         print(f"Loaded pet '{meta.get('displayName', meta.get('id', '?'))}': "
-              f"{cols}x{rows} grid, {cw}x{ch} cells → {display_cw}x{display_ch} display")
+              f"{cols}x{rows} grid, {cw}x{ch} cells -> {display_cw}x{display_ch} display")
 
         return {
             "name": meta.get("displayName", meta.get("id", "pet")),
@@ -169,6 +181,7 @@ PIXEL_COLORS = {
 
 PIXELS = {
     "idle": PIXEL_IDLE, "thinking": PIXEL_THINKING, "tool-running": PIXEL_TOOL,
+    "reviewing": PIXEL_THINKING,
     "success": PIXEL_SUCCESS, "failure": PIXEL_FAILURE, "attention": PIXEL_ATTENTION,
 }
 
@@ -179,6 +192,26 @@ PIXEL_SIZE = 20
 
 # ── 事件队列 ──────────────────────────────────────────
 event_queue = queue.Queue()
+status_lock = threading.Lock()
+runtime_status = {
+    "status": "running",
+    "name": "hookcats",
+    "runtime": "builtin",
+    "port": PORT,
+    "currentState": "idle",
+}
+
+
+def update_runtime_state(state: str) -> None:
+    """更新 HTTP status 快照。"""
+    with status_lock:
+        runtime_status["currentState"] = state
+
+
+def get_runtime_status() -> dict:
+    """读取 HTTP status 快照。"""
+    with status_lock:
+        return dict(runtime_status)
 
 
 class PetWindow:
@@ -218,6 +251,7 @@ class PetWindow:
         self.pet_items = []
         self.bubble_text = None
         self.bubble_bg = None
+        self._bubble_token = 0
         self._spritesheet_tk_cache = {}
 
         self._drag_x = 0
@@ -243,19 +277,29 @@ class PetWindow:
         menu.add_command(label="退出 hookcats", command=self.root.destroy)
         menu.tk_popup(event.x_root, event.y_root)
 
-    def set_state(self, state: str, message: str = ""):
-        if self.pet and state not in self.pet["state_rows"]:
-            return
-        if not self.pet and state not in PIXELS:
-            return
+    def render_state(self, state: str) -> str:
+        if self.pet:
+            if state in self.pet["state_rows"]:
+                return state
+            if state == "reviewing" and "thinking" in self.pet["state_rows"]:
+                return "thinking"
+            return "idle"
+        if state in PIXELS:
+            return state
+        return "idle"
+
+    def set_state(self, state: str, message: str = "", ttl_ms: int = BUBBLE_TTL):
+        if state == "idle":
+            self._hide_bubble()
         self.current_state = state
         self.current_frame = 0
         self.state_since = time.time()
+        update_runtime_state(state)
         self._draw_frame()
         if message:
-            self._show_bubble(message)
+            self._show_bubble(message, ttl_ms)
 
-    def _show_bubble(self, text: str):
+    def _show_bubble(self, text: str, ttl_ms: int = BUBBLE_TTL):
         if self.bubble_text:
             self.canvas.delete(self.bubble_text)
             self.canvas.delete(self.bubble_bg)
@@ -271,9 +315,13 @@ class PetWindow:
         self.bubble_text = self.canvas.create_text(
             bw // 2, bh // 2, text=text, fill="#eee", font=("Consolas", 9), anchor="center"
         )
-        self.root.after(BUBBLE_TTL, self._hide_bubble)
+        self._bubble_token += 1
+        token = self._bubble_token
+        self.root.after(ttl_ms, lambda: self._hide_bubble(token))
 
-    def _hide_bubble(self):
+    def _hide_bubble(self, token: int | None = None):
+        if token is not None and token != self._bubble_token:
+            return
         if self.bubble_text:
             self.canvas.delete(self.bubble_text)
             self.bubble_text = None
@@ -293,7 +341,7 @@ class PetWindow:
 
     def _draw_spritesheet_frame(self):
         pet = self.pet
-        state_info = pet["state_rows"].get(self.current_state)
+        state_info = pet["state_rows"].get(self.render_state(self.current_state))
         if not state_info:
             return
         row = state_info["row"]
@@ -312,7 +360,7 @@ class PetWindow:
         self.pet_items.append(item)
 
     def _draw_pixel_frame(self):
-        pixels = PIXELS[self.current_state][self.current_frame % ANIM_FRAMES_PIXEL]
+        pixels = PIXELS[self.render_state(self.current_state)][self.current_frame % ANIM_FRAMES_PIXEL]
         ox = (self.win_w - PIXEL_GRID * PIXEL_SIZE) // 2
         oy = 36
         for row in range(PIXEL_GRID):
@@ -331,18 +379,26 @@ class PetWindow:
 
     def _animate(self):
         self._draw_frame()
+        render_state = self.render_state(self.current_state)
         if self.pet:
-            state_info = self.pet["state_rows"].get(self.current_state, {})
+            state_info = self.pet["state_rows"].get(render_state, {})
             n_frames = state_info.get("frames", 8)
         else:
             n_frames = ANIM_FRAMES_PIXEL
         self.current_frame = (self.current_frame + 1) % n_frames
 
-        if self.current_state in STATE_TTL:
-            elapsed = (time.time() - self.state_since) * 1000
-            if elapsed >= STATE_TTL[self.current_state]:
+        elapsed = (time.time() - self.state_since) * 1000
+        if self.current_state in TERMINAL_STATE_TTL:
+            if elapsed >= TERMINAL_STATE_TTL[self.current_state]:
                 self.current_state = "idle"
                 self.current_frame = 0
+                update_runtime_state("idle")
+                self._hide_bubble()
+        elif self.current_state in ONGOING_STATES:
+            if elapsed >= ONGOING_STATE_TTL:
+                self.current_state = "idle"
+                self.current_frame = 0
+                update_runtime_state("idle")
                 self._hide_bubble()
 
         self.root.after(1000 // FPS, self._animate)
@@ -351,9 +407,14 @@ class PetWindow:
         try:
             while True:
                 event = event_queue.get_nowait()
+                kind = event.get("kind", "event")
+                msg = event.get("message") or event.get("text") or ""
+                ttl_ms = int(event.get("ttlMs", BUBBLE_TTL))
+                if kind == "say":
+                    self._show_bubble(msg, ttl_ms)
+                    continue
                 state = event.get("type", "idle")
-                msg = event.get("message", "")
-                self.set_state(state, msg)
+                self.set_state(state, msg, ttl_ms)
         except queue.Empty:
             pass
         self.root.after(50, self._poll_events)
@@ -362,28 +423,44 @@ class PetWindow:
 # ── HTTP 服务器 ────────────────────────────────────────
 
 class PetHandler(http.server.BaseHTTPRequestHandler):
+    def read_json_body(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode("utf-8")
+        data = json.loads(body) if body.strip() else {}
+        return data if isinstance(data, dict) else {}
+
+    def send_json(self, status_code: int, payload: dict):
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
     def do_POST(self):
         if self.path == "/api/event":
             try:
-                length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(length).decode("utf-8")
-                event_queue.put(json.loads(body))
-                self.send_response(200)
-            except Exception:
-                self.send_response(400)
+                event_queue.put(self.read_json_body())
+                self.send_json(200, {"ok": True})
+            except Exception as e:
+                self.send_json(400, {"ok": False, "error": str(e)})
+        elif self.path == "/api/say":
+            try:
+                data = self.read_json_body()
+                event_queue.put({
+                    "kind": "say",
+                    "message": data.get("message") or data.get("text") or "",
+                    "ttlMs": data.get("ttlMs", BUBBLE_TTL),
+                })
+                self.send_json(200, {"ok": True})
+            except Exception as e:
+                self.send_json(400, {"ok": False, "error": str(e)})
         else:
-            self.send_response(404)
-        self.end_headers()
+            self.send_json(404, {"ok": False, "error": "not found"})
 
     def do_GET(self):
         if self.path == "/api/status":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps({"status": "running", "name": "hookcats"}).encode())
+            self.send_json(200, get_runtime_status())
         else:
-            self.send_response(404)
-            self.end_headers()
+            self.send_json(404, {"ok": False, "error": "not found"})
 
     def log_message(self, format, *args):
         pass
@@ -403,7 +480,7 @@ def main():
         if idx + 1 < len(args):
             pet_dir = args[idx + 1]
 
-    print(f"🐱 hookcats 启动中... (127.0.0.1:{PORT})")
+    print(f"hookcats 启动中... (127.0.0.1:{PORT})")
     print("   右键宠物 → 退出")
 
     pet_data = load_pet(pet_dir)
